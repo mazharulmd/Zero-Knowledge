@@ -17,6 +17,11 @@ Ablation Variants:
   - VeriGrid_C1C2a    : C1 + Physics-Anchored directional cone (no top-r subspace, no temporal)
   - VeriGrid_C1C2     : C1 + C2a + C2b (no C3 inter-round temporal smoothness)
   - VeriGrid_NoPhys   : Full P_VOT without IEEE-14 Physics Anchor (pure momentum — tests cold-start)
+
+Project-then-prove (client_projection != "none"): honest utilities move their update into the public rule before
+committing to it, so an honest update is never rejected.
+  - VeriGrid-PTP      : full predicate at a tighter radius, honest clients project onto it
+  - NormClip          : global L2 + Linf bound only, honest clients clip. The main rival, tuned with equal effort.
 """
 
 from __future__ import annotations
@@ -51,6 +56,17 @@ class DefenseConfig:
     use_c3: bool = True
     use_physics_anchor: bool = True
     use_quantization: bool = True
+    client_projection: str = "none"  # "none", "clip" (L2/Linf ball) or "project" (whole active predicate)
+
+    def set_radius(self, kappa: float) -> None:
+        """Scale the global bound to kappa and the per-layer bounds in proportion."""
+        self.kappa_layers = tuple(k * kappa / self.kappa_global for k in self.kappa_layers)
+        self.kappa_global = kappa
+
+
+def enforces_predicate(method: str) -> bool:
+    """True for rules checked through P_VOT or a subset of it."""
+    return method.startswith("VeriGrid") or method == "NormClip"
 
 
 @dataclass
@@ -427,7 +443,7 @@ def aggregate_updates(
         )
 
     # 8. VeriGrid-FL (Proposed) & its Ablation Variants
-    if method.startswith("VeriGrid"):
+    if enforces_predicate(method):
         B_layers = vot_state["B_layers"]
         B_inf = float(vot_state["B_inf"])
         v_ref = vot_state["v_ref"]

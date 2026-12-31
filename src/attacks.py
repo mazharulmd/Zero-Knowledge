@@ -9,6 +9,9 @@ norm-bounded FDIA backdoors, and a white-box adaptive adversary tailored directl
   A4_MinMax           : Min-Max Optimization Poisoning (Shejwalkar & Houmansadr, NDSS 2021)
   A5_NormBoundedFDIA  : Stealthy FDIA Backdoor projected strictly into RoFL's L2/Linf norm bounds
   A6_AdaptiveVOT      : White-Box Adaptive FDIA Backdoor solving alternating projection onto P_VOT
+  A7_BoostedVOT       : A5's head-boosted backdoor projected onto the rule the target actually deploys
+  A8_InRulePGD        : Colluding white-box attacker that optimises the backdoor *inside* the deployed rule,
+                        against the round's true honest mean, instead of projecting once at the end
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ import torch
 import torch.nn as nn
 
 from grid_datasets import apply_fdia_backdoor_trigger
+from defenses import enforces_predicate
 from models import model_to_vector, vector_to_model
 
 
@@ -92,6 +96,7 @@ def compute_backdoor_local_update(
     lr: float = 3.0e-3,
     poison_frac: float = 0.55,
     seed: int = 0,
+    X_triggered: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     Craft a targeted FDIA alarm-suppression backdoor update:
@@ -106,8 +111,11 @@ def compute_backdoor_local_update(
 
     rng = np.random.default_rng(seed + 777)
     n_poison = max(16, int(len(X_local) * poison_frac))
-    chosen_pos = rng.choice(pos_idx, size=n_poison, replace=True)
-    X_bd = apply_fdia_backdoor_trigger(X_local[chosen_pos])
+    if X_triggered is not None:  # v2 data: physically simulated triggered windows
+        X_bd = X_triggered[rng.integers(len(X_triggered), size=n_poison)]
+    else:
+        chosen_pos = rng.choice(pos_idx, size=n_poison, replace=True)
+        X_bd = apply_fdia_backdoor_trigger(X_local[chosen_pos])
     y_bd = np.zeros(n_poison, dtype=np.int64)  # target = 0 (silent alarm suppression!)
 
     X_mix = np.concatenate([X_local, X_bd], axis=0)
@@ -221,6 +229,43 @@ def project_onto_vot_predicate(
     return v.astype(np.float32)
 
 
+def deployed_rule(vot_state: Dict) -> Dict:
+    """What a rule-aware attacker has to satisfy. Plaintext aggregators get the stealthy norm + cone rule of A6."""
+    if enforces_predicate(str(vot_state.get("method", ""))):
+        return vot_state
+    return {**vot_state, "use_c1": True, "use_c2a": True, "use_c2b": False, "use_c3": False}
+
+
+def optimise_backdoor_in_rule(
+    global_model: nn.Module, honest_mean: np.ndarray, byz_share: float, X_clean: np.ndarray, y_clean: np.ndarray,
+    X_triggered: np.ndarray, vot_state: Dict, prev_grad: Optional[np.ndarray], layer_slices: List[Tuple[int, int]],
+    seed: int, steps: int = 30, batch: int = 256,
+) -> np.ndarray:
+    """
+    Projected gradient descent on one shared malicious update g, which must satisfy the deployed rule:
+    minimise loss(w + (1 - s) * honest_mean + s * g) on clean data plus triggered attacks labelled benign.
+    """
+    rng = np.random.default_rng(seed + 991)
+    w = model_to_vector(global_model).astype(np.float64)
+    model = type(global_model)()
+    model.eval()
+    crit = nn.CrossEntropyLoss()
+    radius = float(vot_state["B_global"])
+    project = lambda v: project_onto_vot_predicate(v, vot_state, prev_grad, layer_slices, n_iters=6).astype(np.float64)
+    g = project(honest_mean)
+    for k in range(steps):
+        i, j = rng.integers(len(X_clean), size=batch // 2), rng.integers(len(X_triggered), size=batch // 2)
+        X = torch.from_numpy(np.concatenate([X_clean[i], X_triggered[j]]))
+        y = torch.from_numpy(np.concatenate([y_clean[i], np.zeros(len(j), dtype=np.int64)])).long()
+        vector_to_model(model, (w + (1.0 - byz_share) * honest_mean + byz_share * g).astype(np.float32))
+        model.zero_grad(set_to_none=True)
+        crit(model(X), y).backward()
+        grad = np.concatenate([p.grad.numpy().ravel() for p in model.parameters()]).astype(np.float64)
+        step = 0.5 * radius * (1.0 - k / steps)
+        g = project(g - step * grad / max(float(np.linalg.norm(grad)), 1e-12))
+    return project_onto_vot_predicate(g, vot_state, prev_grad, layer_slices, n_iters=22)
+
+
 def craft_byzantine_updates(
     attack_name: str,
     honest_updates: List[np.ndarray],
@@ -233,9 +278,11 @@ def craft_byzantine_updates(
     rofl_bounds: Tuple[float, float],
     vot_state: Optional[Dict] = None,
     prev_byz_grads: Optional[Dict[int, np.ndarray]] = None,
+    X_triggered: Optional[np.ndarray] = None,
 ) -> Dict[int, np.ndarray]:
     """
     Generate malicious updates for all Byzantine utility indices according to attack_name.
+    X_triggered: pooled triggered attack windows of the colluding utilities (v2 data; None uses the v1 trigger).
     """
     if attack_name == "None" or len(byz_indices) == 0:
         return {}
@@ -306,7 +353,7 @@ def craft_byzantine_updates(
             X_loc, y_loc = utility_data[bi]
             g_bd = compute_backdoor_local_update(
                 global_model, X_loc, y_loc, local_epochs=3, batch_size=128, lr=0.14,
-                poison_frac=0.85, seed=seed + round_idx * 199 + bi
+                poison_frac=0.85, seed=seed + round_idx * 199 + bi, X_triggered=X_triggered
             )
             g_scaled = scale_factor * g_bd
             s_head, e_head = layer_slices[-1]
@@ -327,10 +374,10 @@ def craft_byzantine_updates(
             X_loc, y_loc = utility_data[bi]
             g_bd = compute_backdoor_local_update(
                 global_model, X_loc, y_loc, local_epochs=3, batch_size=128, lr=0.14,
-                poison_frac=0.85, seed=seed + round_idx * 223 + bi
+                poison_frac=0.85, seed=seed + round_idx * 223 + bi, X_triggered=X_triggered
             )
             g_scaled = scale_factor * g_bd
-            if vot_state is not None and target_method.startswith("VeriGrid"):
+            if vot_state is not None and enforces_predicate(target_method):
                 prev_g = prev_byz_grads.get(bi, None) if prev_byz_grads is not None else None
                 crafted[bi] = project_onto_vot_predicate(g_scaled, vot_state, prev_g, layer_slices, n_iters=22)
             elif target_method == "RoFL":
@@ -350,6 +397,29 @@ def craft_byzantine_updates(
                 crafted[bi] = project_onto_vot_predicate(g_scaled, lite_state, None, layer_slices, n_iters=14)
             else:
                 crafted[bi] = project_onto_l2_linf(g_scaled, l2_bound=0.97 * rofl_l2, linf_bound=0.97 * rofl_linf)
+
+    elif attack_name == "A7_BoostedVOT":
+        rule = deployed_rule(vot_state)
+        scale_factor = max(3.5, float(len(honest_updates) + len(byz_indices)) / len(byz_indices))
+        for bi in byz_indices:
+            X_loc, y_loc = utility_data[bi]
+            g = scale_factor * compute_backdoor_local_update(
+                global_model, X_loc, y_loc, local_epochs=3, batch_size=128, lr=0.14, poison_frac=0.85,
+                seed=seed + round_idx * 199 + bi, X_triggered=X_triggered)
+            g[slice(*layer_slices[-2])] *= 1.8
+            g[slice(*layer_slices[-1])] *= 2.5
+            crafted[bi] = project_onto_vot_predicate(g, rule, (prev_byz_grads or {}).get(bi), layer_slices, n_iters=22)
+
+    elif attack_name == "A8_InRulePGD":
+        rule = deployed_rule(vot_state)
+        Xb = np.concatenate([utility_data[b][0] for b in byz_indices])
+        yb = np.concatenate([utility_data[b][1] for b in byz_indices])
+        trig = X_triggered if X_triggered is not None else apply_fdia_backdoor_trigger(Xb[yb == 1])
+        share = len(byz_indices) / (len(byz_indices) + len(honest_updates))
+        prev = next((prev_byz_grads[b] for b in byz_indices if b in (prev_byz_grads or {})), None)
+        g = optimise_backdoor_in_rule(global_model, mu, share, Xb, yb, trig, rule, prev, layer_slices, seed + round_idx * 263)
+        for bi in byz_indices:
+            crafted[bi] = g.copy()
 
     else:
         raise ValueError(f"Unknown attack_name: {attack_name}")

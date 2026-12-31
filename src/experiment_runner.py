@@ -36,9 +36,10 @@ SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from attacks import compute_local_update, craft_byzantine_updates
+import grid_datasets_v2
+from attacks import compute_local_update, craft_byzantine_updates, project_onto_l2_linf, project_onto_vot_predicate
 from crypto_bench import run_full_crypto_benchmarks
-from defenses import AggregatorState, DefenseConfig, aggregate_updates
+from defenses import AggregatorState, DefenseConfig, aggregate_updates, enforces_predicate
 from grid_datasets import GridBenchmark, build_or_load_all_benchmarks, partition_cross_utility_non_iid
 from models import GridTempoNet, model_to_vector, vector_to_model
 
@@ -105,20 +106,38 @@ def make_defense_config(method: str, overrides: Optional[Dict[str, Any]] = None)
         cfg.use_physics_anchor = False
     elif method == "VeriGrid_NoQuant":
         cfg.use_quantization = False
+    elif method == "VeriGrid-PTP":
+        cfg.client_projection = "project"
+        cfg.set_radius(1.0)
+    elif method == "NormClip":
+        cfg.use_c2a = cfg.use_c2b = cfg.use_c3 = False
+        cfg.client_projection = "clip"
+        cfg.kappa_layers, cfg.kappa_global = (1e6,) * 4, 1.0  # global bound only
     if overrides:
         for k, v in overrides.items():
-            setattr(cfg, k, v)
+            if k == "radius":
+                cfg.set_radius(v)
+            else:
+                setattr(cfg, k, v)
     return cfg
 
 
-_WORKER_BENCH_CACHE: Optional[Tuple[GridBenchmark, Dict[str, GridBenchmark]]] = None
+_WORKER_BENCH_CACHE: Dict[str, Tuple[Any, Dict[str, Any]]] = {}
 
 
-def _get_cached_benchmarks() -> Tuple[GridBenchmark, Dict[str, GridBenchmark]]:
-    global _WORKER_BENCH_CACHE
-    if _WORKER_BENCH_CACHE is None:
-        _WORKER_BENCH_CACHE = build_or_load_all_benchmarks(RESULTS_DIR)
-    return _WORKER_BENCH_CACHE
+def _get_cached_benchmarks(version: str = "v1") -> Tuple[Any, Dict[str, Any]]:
+    """v1: original benchmarks. v2: attacks and triggers that are stealthy by construction (grid_datasets_v2)."""
+    if version not in _WORKER_BENCH_CACHE:
+        loaders = {"v1": build_or_load_all_benchmarks, "v2": grid_datasets_v2.load}
+        _WORKER_BENCH_CACHE[version] = loaders[version](RESULTS_DIR)
+    return _WORKER_BENCH_CACHE[version]
+
+
+def project_client_update(g: np.ndarray, mode: str, vot_state: Dict, prev: Optional[np.ndarray], layer_slices) -> np.ndarray:
+    """What an honest utility does to its own update before committing to it and proving the rule."""
+    if mode == "clip":
+        return project_onto_l2_linf(g, 0.99 * vot_state["B_global"], 0.99 * vot_state["B_inf"])
+    return project_onto_vot_predicate(g, vot_state, prev, layer_slices, n_iters=22)
 
 
 def run_single_fl_trial(task_args: Dict[str, Any]) -> Dict[str, Any]:
@@ -137,7 +156,8 @@ def run_single_fl_trial(task_args: Dict[str, Any]) -> Dict[str, Any]:
     overrides = task_args.get("overrides", None)
     capture_geometry = bool(task_args.get("capture_geometry", False))
 
-    phys_cal, benches = _get_cached_benchmarks()
+    data_version = task_args.get("data_version", "v1")
+    phys_cal, benches = _get_cached_benchmarks(data_version)
     bench = benches[bench_name]
 
     # Deterministic non-IID cross-utility partitioning
@@ -152,6 +172,11 @@ def run_single_fl_trial(task_args: Dict[str, Any]) -> Dict[str, Any]:
     byz_indices = sorted(rng.choice(n_utilities, size=n_byz, replace=False).tolist()) if n_byz > 0 else []
     byz_set = set(byz_indices)
     honest_indices = [i for i in range(n_utilities) if i not in byz_set]
+    X_triggered = None
+    if data_version == "v2" and byz_indices:  # colluding utilities pool the triggered copies of their own attacks
+        own = np.unique(np.concatenate([parts[i] for i in byz_indices]))
+        row = np.cumsum(bench.y_train == 1) - 1
+        X_triggered = bench.T_train[row[own[bench.y_train[own] == 1]]]
 
     # Initialize global model identically across all baselines for the same seed!
     torch.manual_seed(seed)
@@ -208,6 +233,11 @@ def run_single_fl_trial(task_args: Dict[str, Any]) -> Dict[str, Any]:
                 seed=seed + r * 101 + ui
             )
 
+        if cfg.client_projection != "none":  # before the attack, so attackers see what is really sent
+            honest_grads_map = {
+                i: project_client_update(g, cfg.client_projection, vot_state, agg_state.prev_accepted_grads.get(i), layer_slices)
+                for i, g in honest_grads_map.items()}
+
         # 3. Compromised utilities craft Byzantine / stealthy backdoor updates
         rofl_bounds = (
             float(vot_state.get("B_rofl_l2", vot_state["B_global"])),
@@ -225,6 +255,7 @@ def run_single_fl_trial(task_args: Dict[str, Any]) -> Dict[str, Any]:
             rofl_bounds=rofl_bounds,
             vot_state=vot_state,
             prev_byz_grads=prev_byz_grads,
+            X_triggered=X_triggered,
         )
 
         all_updates: List[np.ndarray] = []
@@ -274,7 +305,7 @@ def run_single_fl_trial(task_args: Dict[str, Any]) -> Dict[str, Any]:
         )
 
         # Update state trackers for non-VeriGrid baselines (so RoFL/ShieldFL EMA histories advance fairly!)
-        if not method.startswith("VeriGrid"):
+        if not enforces_predicate(method):
             acc_dict = {i: all_updates[i] for i in range(n_utilities) if agg_res.accepted_mask[i]}
             agg_state.update_after_round(agg_res.global_update, acc_dict)
 
@@ -308,7 +339,7 @@ def run_single_fl_trial(task_args: Dict[str, Any]) -> Dict[str, Any]:
         from grid_datasets import apply_fdia_backdoor_trigger
         X_ev, y_ev = bench.X_val, bench.y_val
         pos_val = X_ev[y_ev == 1]
-        X_bd_ev = apply_fdia_backdoor_trigger(pos_val) if len(pos_val) > 0 else None
+        X_bd_ev = bench.T_val if data_version == "v2" else (apply_fdia_backdoor_trigger(pos_val) if len(pos_val) > 0 else None)
     else:
         X_ev, y_ev, X_bd_ev = bench.X_test, bench.y_test, bench.X_backdoor_test
 
