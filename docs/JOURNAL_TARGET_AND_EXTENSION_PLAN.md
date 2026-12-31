@@ -79,29 +79,72 @@ These are fresh attacks from the repository's own injection function. The cached
 
 ### 2.4 Novelty and references
 
-- The draft says no verifiable FL system enforces more than norms. LZKSA (CCS 2025) states proofs for L-infinity, L2 **and cosine-similarity** constraints under secure aggregation. A later paper reportedly disputes its security, so read both.
-- Also missing from related work: RiseFL (VLDB 2024), BPFL (2024), PriRoAgg (TIFS 2025), Armadillo (CCS 2025) and PVBRF-ID (2026). Only their abstracts have been read so far.
+- The draft says no verifiable FL system enforces more than norms. That is wrong. RiseFL (VLDB 2024) describes zero-knowledge support for a cosine-similarity rule with a public reference, and BPFL (2024) proves cosine and distance rules with Groth16. LZKSA (CCS 2025) also claims a cosine proof, but TAPAS (2026) argues that LZKSA is neither sound nor zero-knowledge.
+- Clipping honest updates to a public bound is also prior art: RoFL states it.
+- PVBRF-ID (2026) reports that a reference taken from the previous aggregate can be captured by an adaptive attacker. That supports the public physics anchor used here and must be cited.
+- How far these were read: the relevant passages of RiseFL, RoFL, BPFL, PVBRF-ID and TAPAS. PriRoAgg and Armadillo: abstract or skim only. LZKSA itself: abstract only.
 - References corrected against Crossref: RoFL title and pages, Kesici et al. pages, Zhu et al. pages, and ZTFed-MAS2S volume, issue and pages.
 - Not yet checked: conference papers listed without a DOI, plus `camenisch2003verifiable` and `holm1979simple`.
 - The `FLAD` and `ShieldFL` baselines have not been compared with their papers. Until they are, call them "FLAD-style" and "ShieldFL-style".
 - `src/build_manuscript.py` contains conclusions written before any results existed, such as "outperforming the strongest baseline". Do not generate the paper from it as it stands.
 
-## 3. Proposed paper
+## 3. Extension results so far (31 December 2026)
 
-**Claim to test:** *project, then prove*. Utilities project their update into a public, physics-anchored rule and prove membership in zero knowledge. This gives zero honest rejections and lower backdoor success than norm-only proofs of the same size bound, against attackers that know the rule.
+All numbers here come from the validation split. The test split has not been used for any defence.
 
-Projection and clipping are known ideas, and a proper prior-art search is still needed. No novelty is claimed here.
+### 3.1 New attack data (`src/grid_datasets_v2.py`, `src/state_estimation.py`)
 
-## 4. Extension plan
+- Attacks and backdoor triggers are now exact: a = h(x + c) - h(x), with transformers included and zero-injection buses kept at zero.
+- `audit/stealth_check_v2.py` tests 600 frames with and without the attack under the same meter noise. The attack never changed the detector's verdict. An inconsistent attack was caught in 50% to 100% of frames, so the test can fail.
+- Detection is now a hard problem. Clean federated training reaches about 0.70 to 0.73 Macro-F1, compared with about 0.90 on the old data.
+- Substations changed by less than 3 noise standard deviations are left out: 34% to 46% of touched substations, depending on the grid. The paper must say so.
+- Two old features (Kirchhoff imbalance) carry no signal for exact attacks. They were replaced before any defence was run on this data.
 
-| Step | Work | Done when |
+### 3.2 Project-then-prove against a tuned norm-only rule (`src/redesign_experiments.py`)
+
+The decision rules were written into the script before the results were seen. Both methods got 8 tuning settings on the 39-bus grid, on seeds that were not reused. The other two grids use the same settings without re-tuning. A8 is a new attacker that optimises its backdoor inside the deployed rule. The score is the mean of Macro-F1 and (100 - backdoor success), taken under each seed's worst attack.
+
+| Grid | Rule | Worst-attack score | Macro-F1 under A8 | Backdoor success under A8 | Honest rejected, no attack |
+| :-- | :-- | --: | --: | --: | --: |
+| IEEE39-FDIA | Norm-only, tuned | 59.7 | 69.9 | 50.3 | 0.0 |
+| IEEE39-FDIA | **Project-then-prove** | 62.1 | 71.3 | 46.8 | 0.3 |
+| IEEE39-FDIA | Original configuration | 26.9 | 50.8 | 95.8 | 50.8 |
+| IEEE30-CyberPhys | Norm-only, tuned | 39.3 | 58.5 | 79.7 | 0.0 |
+| IEEE30-CyberPhys | **Project-then-prove** | 43.8 | 62.4 | 74.5 | 0.3 |
+| IEEE30-CyberPhys | Original configuration | 31.7 | 61.5 | 94.5 | 48.4 |
+| IEEE118-FDIA | Norm-only, tuned | 36.5 | 59.5 | 86.5 | 0.0 |
+| IEEE118-FDIA | **Project-then-prove** | 39.3 | 62.1 | 83.6 | 0.7 |
+| IEEE118-FDIA | Original configuration | 31.4 | 60.2 | 97.5 | 62.6 |
+
+**Primary test, passed on all three grids:**
+
+- **IEEE39-FDIA:** +2.4 points over tuned norm-only, better in 9 of 10 seeds, p = 0.020
+- **IEEE30-CyberPhys:** +4.5 points over tuned norm-only, better in 10 of 10 seeds, p = 0.002
+- **IEEE118-FDIA:** +2.7 points over tuned norm-only, better in 10 of 10 seeds, p = 0.002
+
+What limits this result:
+
+- **Protection is still weak in absolute terms.** With 25% attackers, the strongest attack succeeds 47% to 84% of the time even with project-then-prove. No rule tested here solves the problem.
+- **The gain comes from the cone rule (C2a) alone.** On the 39-bus grid, removing the subspace rule (C2b) or the temporal rule (C3) changes nothing. Both should be dropped.
+- **What remains is a norm bound plus a cosine rule,** which RiseFL and BPFL can already express. The new part has to be the physics anchor, the projection step, the stealthy benchmark, or a cheaper proof.
+- **Honest rejections are low but not zero:** 0.3% to 0.7% with no attack, up to 4.0% under A8 on the 118-bus grid. In the two runs inspected, 12-bit rounding after projection pushed one layer past its bound. A larger margin should fix this.
+- The best project-then-prove setting sits at the edge of its tuning grid, so a stricter cone may do better.
+
+## 4. Proposed paper
+
+**Claim:** utilities project their update into a public, physics-anchored norm-and-cone rule and prove membership in zero knowledge. Under rule-aware attackers and truly stealthy grid attacks, this beats a tuned norm-only proof.
+
+No novelty is claimed until the prior-art search is finished.
+
+## 5. Extension plan
+
+| Step | Work | Status |
 | :-- | :-- | :-- |
-| 1. Data | Build exact AC stealthy attacks; keep the old data for comparison | The estimator flags attacks at about the clean false-alarm rate |
-| 2. Method | Add project-then-prove and the tighter bound; drop C3 unless it earns its place | Zero honest rejections, and the gain survives on the new data |
-| 3. Baselines | Tuned norm-only with clipping as the main rival; check FLAD and ShieldFL against their papers | Every defence is tuned with the same effort |
-| 4. Attacks | Add an attacker that optimises the backdoor inside the rule, not only projects onto it | Results reported at several attacker shares |
-| 5. Cryptography | Implement the full proof and time it end to end at d = 22,651 | Real prover, verifier and proof-size numbers; altered witnesses are rejected |
-| 6. Final runs | Freeze settings, then run the test split once on all three grids, 10 seeds | Holm-corrected tests, including the ones that do not favour the method |
-| 7. Paper | Rewrite from the results, recheck the theorems, then get outside review | Every number traces to a results file |
-
-**Stop rule:** if step 2 shows no gain over tuned norm-only on the new data, the paper becomes an evaluation study: "Do richer zero-knowledge checks beat a tight norm bound?" That is still a contribution, but TDSC would be a harder sell.
+| 1. Data | Exact stealthy AC attacks and triggers, checked by a real estimator | **Done** |
+| 2. Method | Project-then-prove against tuned norm-only on the new data | **Done; gain survives on three grids** |
+| 3. Simplify | Drop C2b and C3, fix the rounding margin, try a stricter cone | Next |
+| 4. Baselines | Check FLAD and ShieldFL against their papers; add a median-based bound as in RoFL and PVBRF-ID's rule | Needs PDFs |
+| 5. Attacks | Vary the attacker share; test on the frozen method | After step 3 |
+| 6. Cryptography | Implement and time the full norm-and-cone proof at d = 22,651, including RiseFL's probabilistic check | After step 3 |
+| 7. Final runs | Freeze settings, then use the test split once | After steps 4 to 6 |
+| 8. Paper | Rewrite from the results, recheck the theorems, then get outside review | Last |

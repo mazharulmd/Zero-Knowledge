@@ -13,6 +13,10 @@
 
 To regenerate `ieee_smartgrid_benchmarks.npz` from scratch using `pandapower`, simply delete the file and re-run `src/experiment_runner.py` (uses fixed seeds `1014, 2039, 3118, 4030`).
 
+### Version 2 (`ieee_smartgrid_benchmarks_v2.npz`)
+
+Built by `python src/grid_datasets_v2.py --rebuild` (about one minute on 4 cores). Attacks are stealthy by construction and checked with a real AC state estimator; the 100% evasion figures in the v1 table above do not hold under that check. See `docs/JOURNAL_TARGET_AND_EXTENSION_PLAN.md`. `results/redesign/` holds the validation-split experiments on this data.
+
 ## 2. Files Generated When You Run `./run_all.sh`
 
 Running `./run_all.sh` (or `python3 -u src/experiment_runner.py`) writes the following auditable experimental artifacts here:
